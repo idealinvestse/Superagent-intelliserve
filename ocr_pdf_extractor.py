@@ -10,6 +10,8 @@ import pathlib
 from typing import List, Dict, Optional
 import re
 import io
+import shutil
+import platform
 
 # Try to import different PDF processing libraries
 try:
@@ -42,6 +44,12 @@ except ImportError:
     OCR_AVAILABLE = False
     print("OCR libraries not available. Install with: pip install pytesseract pillow")
 
+# Optional: structured output for tesseract (TSV)
+try:
+    from pytesseract import Output as TesseractOutput
+except Exception:
+    TesseractOutput = None
+
 
 class OCRPDFToMarkdownExtractor:
     """A class to extract PDF content using OCR when necessary and convert it to Markdown format."""
@@ -61,16 +69,77 @@ class OCRPDFToMarkdownExtractor:
         
         print(f"Available PDF processing libraries: {', '.join(self.available_libraries)}")
         
+        # Output & formatting options
+        self.save_images = True
+        self.assets_root = pathlib.Path("assets")
+        self.detect_code_blocks = True
+        self.detect_bullets = True
+
         if OCR_AVAILABLE:
-            # Try to set tesseract path for Windows
-            try:
-                # You might need to adjust this path based on your Tesseract installation
-                pytesseract.pytesseract.tesseract_cmd = r'C:\Program Files\Tesseract-OCR\tesseract.exe'
-            except Exception:
-                pass
+            # Resolve Tesseract-OCR executable automatically if possible
+            self._resolve_tesseract_cmd()
             print("OCR capabilities available")
         else:
             print("OCR capabilities NOT available - will only extract text directly")
+
+    def _resolve_tesseract_cmd(self) -> None:
+        """Attempt to auto-detect tesseract executable across platforms."""
+        # If already configured, respect it
+        current = getattr(pytesseract.pytesseract, "tesseract_cmd", None)
+        if current and os.path.isfile(current):
+            print(f"Using configured Tesseract at: {current}")
+            return
+
+        # 1) Check env override
+        env_vars = [
+            "TESSERACT_CMD",
+            "TESSERACT_PATH",
+            "TESSERACT_EXE",
+        ]
+        for var in env_vars:
+            val = os.environ.get(var)
+            if val and os.path.isfile(val):
+                pytesseract.pytesseract.tesseract_cmd = val
+                print(f"Detected Tesseract from %{var}%: {val}")
+                return
+
+        # 2) Check PATH
+        which = shutil.which("tesseract")
+        if which and os.path.isfile(which):
+            pytesseract.pytesseract.tesseract_cmd = which
+            print(f"Detected Tesseract on PATH: {which}")
+            return
+
+        # 3) Common install locations (Windows)
+        if platform.system().lower().startswith("win"):
+            candidates = [
+                r"C:\\Program Files\\Tesseract-OCR\\tesseract.exe",
+                r"C:\\Program Files (x86)\\Tesseract-OCR\\tesseract.exe",
+                # UB Mannheim installer typical path
+                r"C:\\Users\\%USERNAME%\\AppData\\Local\\Programs\\Tesseract-OCR\\tesseract.exe",
+            ]
+            expanded = [os.path.expandvars(p) for p in candidates]
+            for path in expanded:
+                if os.path.isfile(path):
+                    pytesseract.pytesseract.tesseract_cmd = path
+                    print(f"Detected Tesseract in common location: {path}")
+                    return
+
+        # 4) macOS/Linux common paths (best effort)
+        unix_candidates = [
+            "/usr/bin/tesseract",
+            "/usr/local/bin/tesseract",
+            "/opt/homebrew/bin/tesseract",
+            "/opt/local/bin/tesseract",
+        ]
+        for path in unix_candidates:
+            if os.path.isfile(path):
+                pytesseract.pytesseract.tesseract_cmd = path
+                print(f"Detected Tesseract in common unix location: {path}")
+                return
+
+        # Not found; leave default and let runtime error guide installation
+        print("Warning: Tesseract-OCR not found. Please install it and re-run. See README for instructions.")
     
     def extract_with_pymupdf_and_ocr(self, pdf_path: str) -> str:
         """Extract text using PyMuPDF with OCR fallback for image-based PDFs."""
@@ -100,12 +169,27 @@ class OCRPDFToMarkdownExtractor:
                 img_data = pix.tobytes("png")
                 img = Image.open(io.BytesIO(img_data))
                 
+                # Optionally export page image and link
+                if self.save_images:
+                    assets_dir = self._ensure_assets_dir(pdf_path)
+                    img_name = f"page-{page_num + 1}.png"
+                    (assets_dir / img_name).write_bytes(img_data)
+                    rel_path = self._relative_asset_path(assets_dir / img_name)
+                    md_content.append(f"![Page {page_num + 1}]({rel_path})\n\n")
+                
                 # Perform OCR
                 text = pytesseract.image_to_string(img)
                 print(f"OCR extracted {len(text)} characters from page {page_num + 1}")
+                
+                # Attempt OCR-based table extraction
+                ocr_tables = self._ocr_tables_from_image(img)
+                if ocr_tables:
+                    for i, md_table in enumerate(ocr_tables, start=1):
+                        md_content.append(f"\n\n## OCR Table {i}\n\n")
+                        md_content.append(md_table + "\n")
             
             if text.strip():
-                # Clean up the text
+                # Clean up and format the text
                 cleaned_text = self._clean_text(text)
                 md_content.append(cleaned_text)
             else:
@@ -182,31 +266,145 @@ class OCRPDFToMarkdownExtractor:
         # Split into lines for processing
         lines = text.split('\n')
         cleaned_lines = []
+        in_code_block = False
         
         for line in lines:
             stripped_line = line.strip()
             if not stripped_line:
-                # Keep blank lines but limit consecutive ones
                 if not cleaned_lines or cleaned_lines[-1] != '':
                     cleaned_lines.append('')
                 continue
             
-            # Check if line looks like a header
+            # Headings
             if stripped_line.isupper() and len(stripped_line) < 50:
-                # Convert to markdown header
                 cleaned_lines.append(f"## {stripped_line.title()}")
-            elif re.match(r'^[0-9]+\.\s', stripped_line):
-                # Handle numbered sections as headers
+                continue
+            if re.match(r'^[0-9]+\.\s', stripped_line):
                 cleaned_lines.append(f"### {stripped_line}")
-            elif re.match(r'^[0-9]+\.[0-9]+\.?\s', stripped_line):
-                # Handle sub-numbered sections
+                continue
+            if re.match(r'^[0-9]+\.[0-9]+\.?\s', stripped_line):
                 cleaned_lines.append(f"#### {stripped_line}")
-            else:
-                cleaned_lines.append(line)
+                continue
+            
+            # Bullets
+            if self.detect_bullets and re.match(r'^(?:[-*•·]|\d+\))\s+', stripped_line):
+                cleaned_lines.append('- ' + re.sub(r'^(?:[-*•·]|\d+\))\s+', '', stripped_line))
+                continue
+            
+            # Code block heuristic
+            if self.detect_code_blocks:
+                looks_like_code = bool(re.search(r'[{};<>]|\b(def|class|import|from|if|for|while|return|var|let|const|function)\b', stripped_line))
+                if looks_like_code and not in_code_block:
+                    cleaned_lines.append('```')
+                    in_code_block = True
+                elif in_code_block and not looks_like_code:
+                    cleaned_lines.append('```')
+                    in_code_block = False
+            
+            cleaned_lines.append(line)
+        
+        if in_code_block:
+            cleaned_lines.append('```')
         
         # Join lines and remove excessive blank lines at the end
         result = "\n".join(cleaned_lines).strip()
         return result
+
+    def _ensure_assets_dir(self, pdf_path: str) -> pathlib.Path:
+        """Ensure an assets directory exists for a given PDF, e.g., assets/<pdf_stem>."""
+        pdf_stem = pathlib.Path(pdf_path).stem
+        target = self.assets_root / pdf_stem
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+
+    def _relative_asset_path(self, path: pathlib.Path) -> str:
+        """Return a path string relative to the project root for markdown linking."""
+        try:
+            return str(path.relative_to(pathlib.Path.cwd()))
+        except Exception:
+            return str(path)
+
+    def _ocr_tables_from_image(self, img: Image.Image) -> List[str]:
+        """Detect table-like structures from OCR TSV and build markdown tables (heuristic)."""
+        if not OCR_AVAILABLE:
+            return []
+        try:
+            if TesseractOutput is None:
+                tsv = pytesseract.image_to_data(img)
+                rows = [r.split('\t') for r in tsv.splitlines() if r.strip()]
+                if not rows:
+                    return []
+                header = rows[0]
+                data = rows[1:]
+                # Normalize
+                words = []
+                for r in data:
+                    if len(r) >= 12 and r[11].strip():
+                        try:
+                            words.append({
+                                'text': r[11],
+                                'left': int(r[6]),
+                                'top': int(r[7]),
+                                'width': int(r[8]),
+                                'height': int(r[9]),
+                            })
+                        except Exception:
+                            continue
+            else:
+                df = pytesseract.image_to_data(img, output_type=TesseractOutput.DATAFRAME)  # type: ignore
+                df = df.dropna(subset=['text'])  # type: ignore
+                df = df[df['conf'].astype(float) > 40]  # type: ignore
+                words = []
+                for _, r in df.iterrows():  # type: ignore
+                    t = str(r.get('text', '')).strip()
+                    if not t:
+                        continue
+                    words.append({
+                        'text': t,
+                        'left': int(r.get('left', 0)),
+                        'top': int(r.get('top', 0)),
+                        'width': int(r.get('width', 0)),
+                        'height': int(r.get('height', 0)),
+                    })
+            if not words:
+                return []
+            # Group words into rows by y proximity
+            words.sort(key=lambda w: (w['top'], w['left']))
+            rows = []
+            row_tol = 10
+            current_top = None
+            for w in words:
+                if current_top is None or abs(w['top'] - current_top) > row_tol:
+                    rows.append([w])
+                    current_top = w['top']
+                else:
+                    rows[-1].append(w)
+            # Determine columns by clustering x positions
+            lefts = sorted({w['left'] for r in rows for w in r})
+            columns = []
+            col_tol = 40
+            for x in lefts:
+                if not columns or abs(x - columns[-1]) > col_tol:
+                    columns.append(x)
+            num_cols = min(max(len(columns), 1), 8)
+            # Build table rows
+            md_rows = []
+            for r in rows:
+                cells = [''] * num_cols
+                for w in r:
+                    idx = min(range(num_cols), key=lambda i: abs(w['left'] - columns[i]))
+                    cells[idx] = (cells[idx] + ' ' + w['text']).strip() if cells[idx] else w['text']
+                md_rows.append(cells)
+            # Markdown table
+            header = md_rows[0]
+            table_md = []
+            table_md.append('| ' + ' | '.join([c or ' ' for c in header]) + ' |')
+            table_md.append('|' + '|'.join([' --- ' for _ in header]) + '|')
+            for r in md_rows[1:]:
+                table_md.append('| ' + ' | '.join([c or ' ' for c in r]) + ' |')
+            return ['\n'.join(table_md)]
+        except Exception:
+            return []
     
     def _table_to_markdown(self, table: List[List[Optional[str]]]) -> str:
         """Convert a table to Markdown format."""
