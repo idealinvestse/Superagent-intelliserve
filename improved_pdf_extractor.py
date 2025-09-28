@@ -51,6 +51,10 @@ class ImprovedPDFToMarkdownExtractor:
             raise Exception("No PDF processing libraries available. Please install at least one of: pymupdf, pdfplumber, PyPDF2")
         
         print(f"Available PDF processing libraries: {', '.join(self.available_libraries)}")
+        
+        # Formatting options
+        self.detect_code_blocks = True
+        self.detect_bullets = True
     
     def extract_with_pymupdf(self, pdf_path: str) -> str:
         """Extract text using PyMuPDF (fitz) with better formatting."""
@@ -143,6 +147,7 @@ class ImprovedPDFToMarkdownExtractor:
         # Split into lines for processing
         lines = text.split('\n')
         cleaned_lines = []
+        in_code_block = False
         
         for line in lines:
             stripped_line = line.strip()
@@ -156,14 +161,35 @@ class ImprovedPDFToMarkdownExtractor:
             if stripped_line.isupper() and len(stripped_line) < 50:
                 # Convert to markdown header
                 cleaned_lines.append(f"## {stripped_line.title()}")
+                continue
             elif re.match(r'^[0-9]+\.\s', stripped_line):
                 # Handle numbered sections as headers
                 cleaned_lines.append(f"### {stripped_line}")
+                continue
             elif re.match(r'^[0-9]+\.[0-9]+\.?\s', stripped_line):
                 # Handle sub-numbered sections
                 cleaned_lines.append(f"#### {stripped_line}")
-            else:
-                cleaned_lines.append(line)
+                continue
+            
+            # Bullets
+            elif self.detect_bullets and re.match(r'^(?:[-*•·]|\d+\))\s+', stripped_line):
+                cleaned_lines.append('- ' + re.sub(r'^(?:[-*•·]|\d+\))\s+', '', stripped_line))
+                continue
+            
+            # Code block heuristic
+            elif self.detect_code_blocks:
+                looks_like_code = bool(re.search(r'[{};<>]|\b(def|class|import|from|if|for|while|return|var|let|const|function)\b', stripped_line))
+                if looks_like_code and not in_code_block:
+                    cleaned_lines.append('```')
+                    in_code_block = True
+                elif in_code_block and not looks_like_code:
+                    cleaned_lines.append('```')
+                    in_code_block = False
+            
+            cleaned_lines.append(line)
+        
+        if in_code_block:
+            cleaned_lines.append('```')
         
         # Join lines and remove excessive blank lines at the end
         result = "\n".join(cleaned_lines).strip()

@@ -51,6 +51,10 @@ class PDFToMarkdownExtractor:
             raise Exception("No PDF processing libraries available. Please install at least one of: pymupdf, pdfplumber, PyPDF2")
         
         print(f"Available PDF processing libraries: {', '.join(self.available_libraries)}")
+        
+        # Formatting options
+        self.detect_code_blocks = True
+        self.detect_bullets = True
     
     def extract_with_pymupdf(self, pdf_path: str) -> str:
         """Extract text using PyMuPDF (fitz) - best for preserving formatting."""
@@ -126,12 +130,12 @@ class PDFToMarkdownExtractor:
     
     def _convert_to_markdown(self, text: str) -> str:
         """Convert plain text to Markdown format."""
-        # Replace multiple newlines with double newlines (paragraph separation)
         text = re.sub(r'\n{3,}', '\n\n', text)
         
         # Handle headers (lines in all caps or bold-like formatting)
         lines = text.split('\n')
         processed_lines = []
+        in_code_block = False
         
         for line in lines:
             stripped_line = line.strip()
@@ -146,12 +150,31 @@ class PDFToMarkdownExtractor:
             elif re.match(r'^[0-9]+\.\s', stripped_line):
                 # Handle numbered sections as headers
                 processed_lines.append(f"### {stripped_line}")
+            elif re.match(r'^[0-9]+\.[0-9]+\.?\s', stripped_line):
+                # Handle sub-numbered sections
+                processed_lines.append(f"#### {stripped_line}")
+            elif self.detect_bullets and re.match(r'^(?:[-*•·]|\d+\))\s+', stripped_line):
+                # Handle bullet points
+                processed_lines.append('- ' + re.sub(r'^(?:[-*•·]|\d+\))\s+', '', stripped_line))
+            elif self.detect_code_blocks:
+                # Simple code block detection
+                looks_like_code = bool(re.search(r'[{};<>]|\b(def|class|import|from|if|for|while|return|var|let|const|function)\b', stripped_line))
+                if looks_like_code and not in_code_block:
+                    processed_lines.append('```')
+                    in_code_block = True
+                elif in_code_block and not looks_like_code:
+                    processed_lines.append('```')
+                    in_code_block = False
+                processed_lines.append(line)
             else:
                 processed_lines.append(line)
         
+        if in_code_block:
+            processed_lines.append('```')
+        
         return "\n".join(processed_lines)
     
-    def _table_to_markdown(self, table: List[List[str]]) -> str:
+    def _table_to_markdown(self, table: List[List[Optional[str]]]) -> str:
         """Convert a table to Markdown format."""
         if not table:
             return ""

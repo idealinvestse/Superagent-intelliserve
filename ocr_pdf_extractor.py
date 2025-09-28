@@ -12,6 +12,8 @@ import re
 import io
 import shutil
 import platform
+import argparse
+from pathlib import Path
 
 # Try to import different PDF processing libraries
 try:
@@ -74,6 +76,7 @@ class OCRPDFToMarkdownExtractor:
         self.assets_root = pathlib.Path("assets")
         self.detect_code_blocks = True
         self.detect_bullets = True
+        self.ocr_language = None  # Will auto-detect if None
 
         if OCR_AVAILABLE:
             # Resolve Tesseract-OCR executable automatically if possible
@@ -177,9 +180,22 @@ class OCRPDFToMarkdownExtractor:
                     rel_path = self._relative_asset_path(assets_dir / img_name)
                     md_content.append(f"![Page {page_num + 1}]({rel_path})\n\n")
                 
-                # Perform OCR
-                text = pytesseract.image_to_string(img)
-                print(f"OCR extracted {len(text)} characters from page {page_num + 1}")
+                # Perform OCR with language detection
+                ocr_kwargs = {}
+                if self.ocr_language:
+                    ocr_kwargs['lang'] = self.ocr_language
+                try:
+                    text = pytesseract.image_to_string(img, **ocr_kwargs)
+                    print(f"OCR extracted {len(text)} characters from page {page_num + 1}")
+                except Exception as e:
+                    # If language-specific OCR fails, try with default language
+                    if self.ocr_language:
+                        print(f"OCR with language '{self.ocr_language}' failed: {e}")
+                        print("Falling back to default language detection")
+                        text = pytesseract.image_to_string(img)
+                        print(f"OCR extracted {len(text)} characters from page {page_num + 1}")
+                    else:
+                        raise e
                 
                 # Attempt OCR-based table extraction
                 ocr_tables = self._ocr_tables_from_image(img)
@@ -499,27 +515,49 @@ class OCRPDFToMarkdownExtractor:
 
 
 def main():
-    """Main function to process PDF files."""
-    # PDF files in the current directory
-    PDF_FILES = ["dokumentation.pdf", "grok_report.pdf"]
+    """Main function with CLI argument parsing."""
+    parser = argparse.ArgumentParser(description="Extract PDF content to Markdown with OCR support")
+    parser.add_argument("pdf_files", nargs="*", help="PDF files to process")
+    parser.add_argument("--no-images", action="store_true", help="Disable page image export")
+    parser.add_argument("--method", choices=["pymupdf", "pdfplumber", "pypdf2", "auto"], 
+                        default="auto", help="Extraction method to use")
+    parser.add_argument("--input-dir", type=Path, default=Path("."), 
+                        help="Directory containing PDF files")
+    parser.add_argument("--lang", type=str, default=None,
+                        help="OCR language code (e.g., 'eng', 'swe', 'eng+swe')")
+    
+    args = parser.parse_args()
+    
+    # Determine PDF files to process
+    if args.pdf_files:
+        pdf_files = args.pdf_files
+    else:
+        # Find all PDF files in the input directory
+        pdf_files = [f.name for f in args.input_dir.glob("*.pdf")]
+        if not pdf_files:
+            print(f"[warn] No PDF files found in {args.input_dir}")
+            return
     
     # Create extractor instance
     try:
         extractor = OCRPDFToMarkdownExtractor()
+        # Apply CLI options
+        extractor.save_images = not args.no_images
+        extractor.ocr_language = args.lang
     except Exception as e:
         print(f"Failed to initialize extractor: {e}")
         return
     
     # Process each PDF file
-    for pdf_name in PDF_FILES:
-        pdf_path = pathlib.Path(pdf_name)
+    for pdf_name in pdf_files:
+        pdf_path = args.input_dir / pdf_name
         if not pdf_path.exists():
             print(f"[warn] {pdf_path} not found, skipping")
             continue
         
         try:
             # Extract content and convert to Markdown
-            md_content = extractor.extract_pdf_to_markdown(str(pdf_path))
+            md_content = extractor.extract_pdf_to_markdown(str(pdf_path), method=args.method)
             
             # Save to Markdown file
             output_path = pdf_path.with_suffix(".md")
